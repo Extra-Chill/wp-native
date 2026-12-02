@@ -2,6 +2,11 @@
 
 <!-- Managed by homeboy. Do not hand-edit. -->
 
+## [0.7.1] - 2026-12-02
+
+### Fixed
+- reuse grace window for refresh-token retries after a lost response
+
 ## [0.7.0] - 2026-11-24
 
 ### Added
