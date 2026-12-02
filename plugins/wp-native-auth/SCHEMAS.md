@@ -138,11 +138,12 @@ and it is acceptable.
 
 1. **Login/Register** — `wp_native_auth_issue_refresh_token()` writes a fresh hash, a **fresh `token_family`**, and `prev_token_hash = NULL`.
 2. **Refresh** — `wp_native_auth_refresh_tokens()` rotates via an **atomic conditional UPDATE** that matches the old hash, **preserves `token_family`**, parks the old hash in `prev_token_hash`, and extends `expires_at`. 0 rows affected (a concurrent/replayed rotation already won) is treated as reuse.
-3. **Reuse detected** — a token matching `prev_token_hash` (or the 0-rows-affected race) revokes the **entire `token_family`** (`wp_native_auth_revoke_token_family()`), fires `wp_native_auth_refresh_token_reuse_detected`, and returns `refresh_token_reused` (401).
-4. **Logout/Revoke** — `wp_native_auth_revoke_refresh_token()` sets `revoked_at` for one device. `wp_native_auth_revoke_user_refresh_tokens()` atomically sets it for every active device and token family owned by one user.
-5. **Password changes** — the canonical WordPress `wp_set_password` lifecycle invokes user-wide revocation, covering direct password writes, authenticated `wp_update_user()` changes, and `reset_password()`. Existing access tokens are site transients and remain valid only until their normal 15-minute expiry; no revoked refresh token can mint a replacement. User-wide revocation returns the affected-row count (including `0` for an idempotent no-op) or `WP_Error` on storage failure, and emits distinct success/failure actions.
+3. **Reuse grace window** — a token matching `prev_token_hash` within `wp_native_auth_refresh_reuse_grace_seconds` (default 60s, `0` disables) of the rotation that superseded it is a client retry after a lost response: it gets a freshly rotated pair and the family survives. The window is measured from that original rotation (`last_used_at`); grace rotations do not extend it. A 0-rows-affected race inside the window returns the retryable `refresh_in_progress` (409; OAuth `temporarily_unavailable` 503) without revoking.
+4. **Reuse detected** — a token matching `prev_token_hash` outside the grace window, or against a revoked family (or the 0-rows-affected race outside it), revokes the **entire `token_family`** (`wp_native_auth_revoke_token_family()`), fires `wp_native_auth_refresh_token_reuse_detected`, and returns `refresh_token_reused` (401; OAuth `invalid_grant` 400 per RFC 6749 §5.2).
+5. **Logout/Revoke** — `wp_native_auth_revoke_refresh_token()` sets `revoked_at` for one device. `wp_native_auth_revoke_user_refresh_tokens()` atomically sets it for every active device and token family owned by one user.
+6. **Password changes** — the canonical WordPress `wp_set_password` lifecycle invokes user-wide revocation, covering direct password writes, authenticated `wp_update_user()` changes, and `reset_password()`. Existing access tokens are site transients and remain valid only until their normal 15-minute expiry; no revoked refresh token can mint a replacement. User-wide revocation returns the affected-row count (including `0` for an idempotent no-op) or `WP_Error` on storage failure, and emits distinct success/failure actions.
 
-6. **Push destinations** — every path above that ends a session also clears its `push_token` / `push_provider` (logout and remote revoke, user-wide revocation, family revocation on reuse). Expired rows never receive push and their tokens are cleared the next time a send touches the user.
+7. **Push destinations** — every path above that ends a session also clears its `push_token` / `push_provider` (logout and remote revoke, user-wide revocation, family revocation on reuse). Expired rows never receive push and their tokens are cleared the next time a send touches the user.
 
 ## Common types referenced below
 
@@ -724,7 +725,8 @@ Same as `wp-native/auth-login` output (TokenPair + User).
 | Code | HTTP | Meaning |
 |---|---|---|
 | `invalid_refresh_token` | 401 | Token not found, hash mismatch, or revoked |
-| `refresh_token_reused` | 401 | A previously-rotated (superseded) token was replayed. The **entire token family is revoked** — the client must re-authenticate. Distinct from `invalid_refresh_token`: treat as a hard logout, not a retry. |
+| `refresh_token_reused` | 401 | A previously-rotated (superseded) token was replayed outside the reuse grace window. The **entire token family is revoked** — the client must re-authenticate. Distinct from `invalid_refresh_token`: treat as a hard logout, not a retry. |
+| `refresh_in_progress` | 409 | A concurrent request rotated this token moments ago (inside the grace window). Nothing was revoked; retry with the token you hold. |
 | `refresh_token_expired` | 401 | Token expired (past 30 days without use) |
 | `invalid_device_id` | 400 | `device_id` not a valid UUID v4 |
 | `rate_limited` | 429 | More than one refresh per 5 seconds for the same device |
@@ -1210,6 +1212,10 @@ apply_filters( 'wp_native_auth_access_token_ttl', WP_NATIVE_AUTH_ACCESS_TOKEN_TT
 
 // Override refresh token TTL per user.
 apply_filters( 'wp_native_auth_refresh_token_ttl', WP_NATIVE_AUTH_REFRESH_TOKEN_TTL, $user_id );
+
+// Seconds after a rotation during which the just-superseded refresh token
+// is accepted as a client retry (lost response) instead of reuse. 0 disables.
+apply_filters( 'wp_native_auth_refresh_reuse_grace_seconds', WP_NATIVE_AUTH_REFRESH_REUSE_GRACE_SECONDS, $user_id );
 
 // Pre-validate registration / login (request policy, IP block, etc.).
 apply_filters( 'wp_native_auth_pre_authenticate', null, $identifier, $context );

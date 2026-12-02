@@ -93,6 +93,15 @@ class Test_WP_Native_Auth_OAuth_Token extends WP_UnitTestCase {
 		delete_transient( 'wp_native_auth_refresh_' . md5( $device_id ) );
 	}
 
+	private function age_last_rotation( string $device_id, int $seconds ): void {
+		global $wpdb;
+		$wpdb->update(
+			wp_native_auth_refresh_tokens_table_name(),
+			array( 'last_used_at' => gmdate( 'Y-m-d H:i:s', time() - $seconds ) ),
+			array( 'device_id' => $device_id )
+		);
+	}
+
 	private function device_row( string $device_id ): ?array {
 		global $wpdb;
 		$row = $wpdb->get_row(
@@ -266,13 +275,16 @@ class Test_WP_Native_Auth_OAuth_Token extends WP_UnitTestCase {
 		$this->assertNotSame( $grant['refresh_token'], $rotated['refresh_token'] );
 		$this->assertSame( $family_before, (string) $this->device_row( $device_id )['token_family'] );
 
-		// REUSE: presenting the superseded token again must trip reuse
-		// detection and revoke the family.
+		// REUSE: presenting the superseded token again after the reuse
+		// grace window must trip reuse detection and revoke the family.
+		$this->age_last_rotation( $device_id, WP_NATIVE_AUTH_REFRESH_REUSE_GRACE_SECONDS + 5 );
 		$this->clear_rate_limit( $device_id );
 		$replay = wp_native_auth_oauth_refresh_grant( (string) $grant['refresh_token'], (string) $this->client['client_id'] );
 
 		$this->assertWPError( $replay, 'A replayed refresh token must be rejected.' );
 		$this->assertSame( 'invalid_grant', $replay->get_error_code() );
+		// RFC 6749 §5.2: token-endpoint errors other than invalid_client are 400.
+		$this->assertSame( 400, wp_native_auth_oauth_error_status( $replay ) );
 
 		$row = $this->device_row( $device_id );
 		$this->assertNotEmpty( $row['revoked_at'], 'The whole family must be revoked on reuse.' );
@@ -281,6 +293,36 @@ class Test_WP_Native_Auth_OAuth_Token extends WP_UnitTestCase {
 		$this->clear_rate_limit( $device_id );
 		$after = wp_native_auth_oauth_refresh_grant( (string) $rotated['refresh_token'], (string) $this->client['client_id'] );
 		$this->assertWPError( $after );
+	}
+
+	/**
+	 * 5b. An OAuth client whose refresh response was lost (it timed out
+	 *     after the server rotated) retries with the superseded token inside
+	 *     the reuse grace window and gets a fresh pair (#131).
+	 */
+	public function test_refresh_retry_within_grace_window_via_oauth_path(): void {
+		list( $verifier, $challenge ) = $this->pkce_pair();
+		$grant                        = wp_native_auth_oauth_exchange_code(
+			$this->mint_code( $challenge ),
+			(string) $this->client['client_id'],
+			$this->redirect_uri,
+			$verifier
+		);
+		$this->assertIsArray( $grant );
+		$device_id = wp_native_auth_oauth_device_id( $this->user_id, (string) $this->client['client_id'] );
+
+		$this->clear_rate_limit( $device_id );
+		$lost = wp_native_auth_oauth_refresh_grant( (string) $grant['refresh_token'], (string) $this->client['client_id'] );
+		$this->assertIsArray( $lost );
+
+		$this->clear_rate_limit( $device_id );
+		$retry = wp_native_auth_oauth_refresh_grant( (string) $grant['refresh_token'], (string) $this->client['client_id'] );
+		$this->assertIsArray( $retry, 'A grace retry through the OAuth path must rotate.' );
+		$this->assertEmpty( $this->device_row( $device_id )['revoked_at'], 'A grace retry must not revoke the family.' );
+
+		$this->clear_rate_limit( $device_id );
+		$next = wp_native_auth_oauth_refresh_grant( (string) $retry['refresh_token'], (string) $this->client['client_id'] );
+		$this->assertIsArray( $next, 'The pair from the grace retry keeps working.' );
 	}
 
 	/**

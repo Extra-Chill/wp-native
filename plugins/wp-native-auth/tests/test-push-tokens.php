@@ -308,7 +308,10 @@ class Test_WP_Native_Auth_Push_Tokens extends WP_UnitTestCase {
 		$this->assertSame( array( 'token-phone', 'expo' ), $this->stored( $this->user_id, $this->phone ), 'Rotation keeps the destination.' );
 
 		delete_transient( 'wp_native_auth_refresh_' . md5( $this->phone ) );
+		// Outside the reuse grace window, so the replay is treated as theft.
+		add_filter( 'wp_native_auth_refresh_reuse_grace_seconds', '__return_zero' );
 		$replay = wp_native_auth_refresh_tokens( $issued['token'], $this->phone );
+		remove_filter( 'wp_native_auth_refresh_reuse_grace_seconds', '__return_zero' );
 
 		$this->assertSame( 'refresh_token_reused', $replay->get_error_code() );
 		$this->assertSame( array( null, null ), $this->stored( $this->user_id, $this->phone ) );
