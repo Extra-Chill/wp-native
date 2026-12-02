@@ -39,6 +39,11 @@ define( 'WP_NATIVE_AUTH_REFRESH_TOKEN_TTL', 30 * DAY_IN_SECONDS );
 // Per-device refresh rate limit (seconds between successful refreshes).
 define( 'WP_NATIVE_AUTH_REFRESH_RATE_LIMIT_SECONDS', 5 );
 
+// Seconds after a rotation during which re-presenting the just-superseded
+// refresh token is treated as a client retry (lost response), not theft.
+// Filterable via `wp_native_auth_refresh_reuse_grace_seconds`; 0 disables.
+define( 'WP_NATIVE_AUTH_REFRESH_REUSE_GRACE_SECONDS', 60 );
+
 // Pending authentication challenge lifetime and verification-attempt ceiling.
 define( 'WP_NATIVE_AUTH_CONTINUATION_TTL', 5 * MINUTE_IN_SECONDS );
 define( 'WP_NATIVE_AUTH_CONTINUATION_MAX_ATTEMPTS', 5 );

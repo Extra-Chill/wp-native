@@ -252,6 +252,13 @@ function wp_native_auth_oauth_refresh_grant( string $refresh_token, string $clie
 			return new WP_Error( 'slow_down', $result->get_error_message(), array( 'status' => 429 ) );
 		}
 
+		// A concurrent duplicate refresh inside the reuse grace window: the
+		// grant is still good, so this must not read as invalid_grant (which
+		// tells clients to discard the credential). Retryable 503.
+		if ( 'refresh_in_progress' === $code ) {
+			return new WP_Error( 'temporarily_unavailable', $result->get_error_message(), array( 'status' => 503 ) );
+		}
+
 		// Every other failure — invalid, expired, or replayed token —
 		// surfaces as invalid_grant. Reuse detection has already revoked
 		// the token family inside the rotation by the time this runs.

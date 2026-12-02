@@ -6,6 +6,9 @@
     },
     "tests/device-user-code-standalone-smoke.php": {
       "environment": "standalone-php"
+    },
+    "tests/reuse-grace-standalone-smoke.php": {
+      "environment": "standalone-php"
     }
   }
 }

@@ -12,6 +12,9 @@
  *   3. Two concurrent rotations of the SAME old token: exactly one succeeds.
  *      The atomic conditional UPDATE is simulated by issuing the same old hash
  *      twice — the second attempt sees 0 affected rows and is rejected as reuse.
+ *   4. Reuse grace window (#131): a replay of the just-superseded token within
+ *      the window (a client retry after a lost response) gets a fresh pair and
+ *      does NOT revoke the family; outside it, the family is revoked.
  *
  * Run via the standard WP plugin test harness (wp-env / wp-phpunit). The repo
  * does not yet ship a phpunit bootstrap (tracked separately); CI is expected
@@ -117,7 +120,8 @@ class Test_WP_Native_Auth_Refresh_Reuse_Detection extends WP_UnitTestCase {
 			3
 		);
 
-		// Replay the ORIGINAL (now superseded) token.
+		// Replay the ORIGINAL (now superseded) token after the grace window.
+		$this->age_last_rotation( WP_NATIVE_AUTH_REFRESH_REUSE_GRACE_SECONDS + 5 );
 		$this->clear_rate_limit();
 		$replay = wp_native_auth_refresh_tokens( $original, $this->device_id );
 
@@ -147,9 +151,12 @@ class Test_WP_Native_Auth_Refresh_Reuse_Detection extends WP_UnitTestCase {
 		// Second rotation with the SAME original token — models the losing
 		// side of a concurrent double-refresh. The conditional UPDATE matches
 		// 0 rows (the row no longer holds the old hash), so it must be treated
-		// as reuse, NOT a second valid mint.
+		// as reuse, NOT a second valid mint. With the grace window disabled
+		// the replay is classified as reuse outright.
+		add_filter( 'wp_native_auth_refresh_reuse_grace_seconds', '__return_zero' );
 		$this->clear_rate_limit();
 		$second = wp_native_auth_refresh_tokens( $original, $this->device_id );
+		remove_filter( 'wp_native_auth_refresh_reuse_grace_seconds', '__return_zero' );
 
 		$this->assertWPError( $second, 'Second concurrent rotation must not mint a pair.' );
 		$this->assertSame( 'refresh_token_reused', $second->get_error_code() );
@@ -170,7 +177,119 @@ class Test_WP_Native_Auth_Refresh_Reuse_Detection extends WP_UnitTestCase {
 		$this->assertSame( 'invalid_refresh_token', $result->get_error_code() );
 	}
 
+	/**
+	 * 5. Grace window: the client never received the rotated pair (its
+	 *    request timed out) and retries with the superseded token. It gets a
+	 *    fresh pair, the family survives, and the new token keeps working.
+	 */
+	public function test_replay_within_grace_window_returns_fresh_pair(): void {
+		$original = $this->issue_token();
+		$family   = $this->family_for_device();
+
+		$fired = false;
+		add_action(
+			'wp_native_auth_refresh_token_reuse_detected',
+			static function () use ( &$fired ): void {
+				$fired = true;
+			}
+		);
+
+		$this->clear_rate_limit();
+		$lost = wp_native_auth_refresh_tokens( $original, $this->device_id );
+		$this->assertIsArray( $lost, 'First rotation should succeed (response lost in transit).' );
+
+		$this->clear_rate_limit();
+		$retry = wp_native_auth_refresh_tokens( $original, $this->device_id );
+
+		$this->assertIsArray( $retry, 'A retry inside the grace window must get a fresh pair.' );
+		$this->assertNotSame( $original, $retry['refresh_token'] );
+		$this->assertNotSame( $lost['refresh_token'], $retry['refresh_token'] );
+		$this->assertFalse( $fired, 'A grace retry is not reuse.' );
+		$this->assertFalse( $this->all_family_rows_revoked( $family ), 'The family must survive a grace retry.' );
+
+		// The undelivered pair is superseded; the delivered one rotates.
+		$this->clear_rate_limit();
+		$next = wp_native_auth_refresh_tokens( $retry['refresh_token'], $this->device_id );
+		$this->assertIsArray( $next, 'The pair returned by the grace retry must keep working.' );
+	}
+
+	/**
+	 * 6. The window is measured from the original rotation: retries do not
+	 *    extend it, and a replay after it still revokes the family.
+	 */
+	public function test_grace_retries_do_not_extend_the_window(): void {
+		$original = $this->issue_token();
+		$family   = $this->family_for_device();
+
+		$this->clear_rate_limit();
+		$this->assertIsArray( wp_native_auth_refresh_tokens( $original, $this->device_id ) );
+
+		$this->age_last_rotation( 30 );
+		$this->clear_rate_limit();
+		$this->assertIsArray( wp_native_auth_refresh_tokens( $original, $this->device_id ), 'Second retry inside the window.' );
+
+		$this->age_last_rotation( WP_NATIVE_AUTH_REFRESH_REUSE_GRACE_SECONDS + 5 );
+		$this->clear_rate_limit();
+		$late = wp_native_auth_refresh_tokens( $original, $this->device_id );
+
+		$this->assertWPError( $late );
+		$this->assertSame( 'refresh_token_reused', $late->get_error_code() );
+		$this->assertTrue( $this->all_family_rows_revoked( $family ) );
+	}
+
+	/**
+	 * 7. The window is filterable; 0 disables it.
+	 */
+	public function test_grace_window_filter_zero_disables_it(): void {
+		$original = $this->issue_token();
+		$family   = $this->family_for_device();
+
+		$this->clear_rate_limit();
+		$this->assertIsArray( wp_native_auth_refresh_tokens( $original, $this->device_id ) );
+
+		add_filter( 'wp_native_auth_refresh_reuse_grace_seconds', '__return_zero' );
+		$this->clear_rate_limit();
+		$replay = wp_native_auth_refresh_tokens( $original, $this->device_id );
+		remove_filter( 'wp_native_auth_refresh_reuse_grace_seconds', '__return_zero' );
+
+		$this->assertWPError( $replay );
+		$this->assertSame( 'refresh_token_reused', $replay->get_error_code() );
+		$this->assertTrue( $this->all_family_rows_revoked( $family ) );
+	}
+
+	/**
+	 * 8. A revoked family gets no grace: replay inside the window still fails.
+	 */
+	public function test_grace_window_does_not_revive_revoked_family(): void {
+		$original = $this->issue_token();
+		$family   = $this->family_for_device();
+
+		$this->clear_rate_limit();
+		$this->assertIsArray( wp_native_auth_refresh_tokens( $original, $this->device_id ) );
+
+		wp_native_auth_revoke_token_family( $family );
+
+		$this->clear_rate_limit();
+		$replay = wp_native_auth_refresh_tokens( $original, $this->device_id );
+		$this->assertWPError( $replay );
+		$this->assertSame( 'refresh_token_reused', $replay->get_error_code() );
+	}
+
 	// --- helpers -----------------------------------------------------------
+
+	/**
+	 * Move the device row's last rotation time into the past.
+	 *
+	 * @param int $seconds Seconds ago.
+	 */
+	private function age_last_rotation( int $seconds ): void {
+		global $wpdb;
+		$wpdb->update(
+			wp_native_auth_refresh_tokens_table_name(),
+			array( 'last_used_at' => gmdate( 'Y-m-d H:i:s', time() - $seconds ) ),
+			array( 'device_id' => $this->device_id )
+		);
+	}
 
 	private function family_for_device(): string {
 		global $wpdb;

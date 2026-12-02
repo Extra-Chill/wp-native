@@ -399,6 +399,61 @@ function wp_native_auth_revoke_token_family( string $token_family ): int {
 }
 
 /**
+ * Reuse grace window, in seconds (0 disables it).
+ *
+ * @param int $user_id User whose token is being refreshed.
+ * @return int
+ */
+function wp_native_auth_refresh_reuse_grace_seconds( int $user_id ): int {
+	/**
+	 * Filters how long after a rotation the just-superseded refresh token is
+	 * still accepted as a client retry.
+	 *
+	 * A client whose refresh request timed out (the server rotated, but the
+	 * response never arrived) still holds the superseded token. Within this
+	 * window, presenting it returns a freshly rotated pair instead of being
+	 * treated as theft. Outside it, replay still revokes the whole family
+	 * (RFC 9700 §4.14.2). Return 0 to disable the window.
+	 *
+	 * @param int $seconds Grace window in seconds. Default 60.
+	 * @param int $user_id User whose token is being refreshed.
+	 */
+	$seconds = (int) apply_filters( 'wp_native_auth_refresh_reuse_grace_seconds', WP_NATIVE_AUTH_REFRESH_REUSE_GRACE_SECONDS, $user_id );
+
+	return max( 0, $seconds );
+}
+
+/**
+ * Whether a replay of a session's superseded refresh token falls inside the
+ * reuse grace window. `last_used_at` records when the superseded token was
+ * rotated away (grace rotations leave it unchanged, so the window is measured
+ * from the original rotation and retries cannot extend it).
+ *
+ * @param array<string,mixed> $session Session row.
+ * @param int                 $now_ts  Current Unix time.
+ * @return bool
+ */
+function wp_native_auth_refresh_reuse_in_grace( array $session, int $now_ts ): bool {
+	if ( ! empty( $session['revoked_at'] ) || empty( $session['last_used_at'] ) ) {
+		return false;
+	}
+
+	$grace = wp_native_auth_refresh_reuse_grace_seconds( (int) $session['user_id'] );
+	if ( $grace <= 0 ) {
+		return false;
+	}
+
+	$rotated_ts = strtotime( (string) $session['last_used_at'] . ' UTC' );
+	if ( ! $rotated_ts ) {
+		return false;
+	}
+
+	$age = $now_ts - $rotated_ts;
+
+	return $age >= 0 && $age <= $grace;
+}
+
+/**
  * Rotate a refresh token: validate the supplied token, invalidate it, and
  * issue a fresh access + refresh pair.
  *
@@ -412,6 +467,12 @@ function wp_native_auth_revoke_token_family( string $token_family ): int {
  *     and triggers FULL FAMILY REVOCATION plus a distinct
  *     `refresh_token_reused` error, instead of silently succeeding or
  *     returning a generic invalid-token error.
+ *   - **Reuse grace window** — a client that never received the rotated
+ *     pair (its request timed out after the server rotated) retries with
+ *     the superseded token. Within `wp_native_auth_refresh_reuse_grace_seconds`
+ *     (default 60s) of the rotation that replay is answered with a freshly
+ *     rotated pair, superseding the undelivered one. Outside it, replay
+ *     still revokes the family.
  *
  * Refresh rotation also enforces a 5-second per-device rate limit to
  * prevent runaway client retry loops from generating churn.
@@ -486,9 +547,14 @@ function wp_native_auth_refresh_tokens( string $refresh_token, string $device_id
 	$matches_current = hash_equals( $current_hash, $token_hash );
 	$matches_prev    = ( '' !== $prev_hash && hash_equals( $prev_hash, $token_hash ) );
 
+	// REUSE GRACE: the superseded token replayed shortly after its rotation
+	// is a client retry of a lost response. Rotate again from the current
+	// row state; the undelivered pair is superseded in turn.
+	$in_grace = ! $matches_current && $matches_prev && wp_native_auth_refresh_reuse_in_grace( $session, time() );
+
 	// REUSE DETECTION: a replay of the immediately-superseded token. Burn
 	// the entire family and surface a distinct error so consumers can alarm.
-	if ( ! $matches_current && $matches_prev ) {
+	if ( ! $matches_current && $matches_prev && ! $in_grace ) {
 		wp_native_auth_revoke_token_family( $token_family );
 
 		/**
@@ -514,7 +580,7 @@ function wp_native_auth_refresh_tokens( string $refresh_token, string $device_id
 	}
 
 	// Neither current nor previous hash — a wholly invalid token.
-	if ( ! $matches_current ) {
+	if ( ! $matches_current && ! $in_grace ) {
 		return new WP_Error(
 			'invalid_refresh_token',
 			__( 'Invalid refresh token.', 'wp-native-auth' ),
@@ -603,6 +669,11 @@ function wp_native_auth_refresh_tokens( string $refresh_token, string $device_id
 	// can win — the other affects 0 rows. The family is preserved across
 	// the rotation; the just-superseded hash is parked in prev_token_hash
 	// so a replay of it is detectable on the next call.
+	//
+	// A grace rotation keeps the presented (client-held) token as the
+	// previous hash and keeps last_used_at at the original rotation time, so
+	// further retries stay inside the same bounded window. The undelivered
+	// current hash is discarded.
 	$updated = $wpdb->query(
 		$wpdb->prepare(
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table_name is a trusted internal constant.
@@ -610,8 +681,8 @@ function wp_native_auth_refresh_tokens( string $refresh_token, string $device_id
 			 SET refresh_token_hash = %s, prev_token_hash = %s, last_used_at = %s, expires_at = %s, revoked_at = NULL
 			 WHERE id = %d AND refresh_token_hash = %s AND revoked_at IS NULL",
 			$new_token_hash,
-			$current_hash,
-			$now,
+			$in_grace ? $token_hash : $current_hash,
+			$in_grace ? (string) $session['last_used_at'] : $now,
 			$new_expires_at,
 			(int) $session['id'],
 			$current_hash
@@ -633,6 +704,34 @@ function wp_native_auth_refresh_tokens( string $refresh_token, string $device_id
 	// double-minting a second valid pair from the same old token.
 	if ( 0 === (int) $updated ) {
 		wp_native_auth_revoke_access_token( $access['token'] );
+
+		// A concurrent request rotated this row a moment ago. Inside the
+		// grace window that is a duplicate request from the same client, not
+		// theft: answer with a retryable error and leave the family intact.
+		// The client either received the winning pair or retries with the
+		// token it holds, which the grace path above answers.
+		$latest = $wpdb->get_row(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $table_name is a trusted internal constant.
+				"SELECT * FROM {$table_name} WHERE id = %d LIMIT 1",
+				(int) $session['id']
+			),
+			ARRAY_A
+		);
+		$latest_prev = is_array( $latest ) && isset( $latest['prev_token_hash'] ) ? (string) $latest['prev_token_hash'] : '';
+		if (
+			is_array( $latest )
+			&& '' !== $latest_prev
+			&& ( hash_equals( $latest_prev, $token_hash ) || hash_equals( $latest_prev, $current_hash ) )
+			&& wp_native_auth_refresh_reuse_in_grace( $latest, time() )
+		) {
+			return new WP_Error(
+				'refresh_in_progress',
+				__( 'This refresh token was just rotated by a concurrent request. Retry shortly.', 'wp-native-auth' ),
+				array( 'status' => 409 )
+			);
+		}
+
 		wp_native_auth_revoke_token_family( $token_family );
 
 		/** This action is documented above (reuse-detection branch). */
